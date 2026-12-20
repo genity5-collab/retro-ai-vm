@@ -31,6 +31,8 @@ const note = (m) => {
 
 let browser = null;
 let page = null;
+let busy = 0;
+let lastRestart = 0;
 const startedAt = Date.now();
 const procs = [];
 
@@ -42,6 +44,28 @@ function guard(url) {
     throw new Error('Private addresses are blocked');
   }
   return u.toString();
+}
+
+
+async function setupPage(pg) {
+  await pg.setUserAgent('Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124 Safari/537.36');
+  // lite mode: no images/media/fonts. The AI reads text, and this cuts memory by well over half.
+  await pg.setRequestInterception(true);
+  pg.on('request', (r) => {
+    const t = r.resourceType();
+    if (t === 'media' || t === 'font' || (!DESKTOP && t === 'image')) r.abort();
+    else r.continue();
+  });
+  return pg;
+}
+
+// A fresh tab per navigation avoids detached-frame errors from reusing one page across sites.
+async function freshPage() {
+  await ensure();
+  const old = page;
+  page = await setupPage(await browser.newPage());
+  if (old && !old.isClosed()) { try { await old.close(); } catch (e) { /* ignore */ } }
+  return page;
 }
 
 async function ensure() {
@@ -57,19 +81,11 @@ async function ensure() {
     env,
     args: [
       '--no-sandbox', '--disable-setuid-sandbox', '--disable-dev-shm-usage', '--disable-gpu', '--no-zygote',
-      '--js-flags=--max-old-space-size=192', `--window-size=${W},${H}`, '--disable-extensions', '--mute-audio',
+      '--js-flags=--max-old-space-size=128', '--disable-background-networking', '--disable-default-apps', '--disable-sync', '--no-first-run', '--disable-features=TranslateUI,BackForwardCache', `--window-size=${W},${H}`, '--disable-extensions', '--mute-audio',
     ],
     defaultViewport: { width: W, height: H },
   });
-  page = await browser.newPage();
-  await page.setUserAgent('Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124 Safari/537.36');
-  // block heavy resources to protect the 512MB budget
-  await page.setRequestInterception(true);
-  page.on('request', (r) => {
-    const t = r.resourceType();
-    if (t === 'media' || t === 'font') r.abort();
-    else r.continue();
-  });
+  page = await setupPage(await browser.newPage());
   note('browser started');
   return page;
 }
@@ -84,8 +100,9 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 const tools = {
   async goto({ url }) {
-    const p = await ensure();
+    const p = await freshPage();
     await p.goto(guard(url), { waitUntil: 'domcontentloaded', timeout: 25000 });
+    await sleep(600);
     note(`goto ${url}`);
     return { url: p.url(), title: await p.title() };
   },
@@ -143,7 +160,7 @@ const tools = {
     return { ok: true };
   },
   async search({ query }) {
-    const p = await ensure();
+    const p = await freshPage();
     await p.goto(`https://www.bing.com/search?q=${encodeURIComponent(query)}`, { waitUntil: 'domcontentloaded', timeout: 25000 });
     note(`search ${query}`);
     const raw = await p.evaluate(() =>
@@ -188,16 +205,21 @@ app.get('/health', (req, res) => res.json({
   browser: !!(browser && browser.connected),
   uptime: Math.round((Date.now() - startedAt) / 1000),
   mem: `${Math.round(process.memoryUsage().rss / 1048576)}MB`,
+  container: `${containerMemMB()}MB`,
+  browserMem: `${chromeMemMB()}MB`,
 }));
 
 app.post('/tool/:name', async (req, res) => {
   if (!authed(req)) return res.status(401).json({ error: 'unauthorized' });
   const fn = tools[req.params.name];
   if (!fn) return res.status(404).json({ error: 'unknown tool', tools: Object.keys(tools) });
+  busy += 1;
   try {
     return res.json({ ok: true, result: await fn(req.body || {}) });
   } catch (e) {
     return res.json({ ok: false, error: String(e.message || e).slice(0, 400) });
+  } finally {
+    busy -= 1;
   }
 });
 
@@ -223,6 +245,41 @@ setInterval(async () => {
     for (const c of wss.clients) if (c.readyState === 1) c.send(b);
   } catch (e) { /* ignore */ }
 }, 1000);
+
+
+// Memory watchdog: Render kills the whole container at 512MB. Restart only the browser well before that.
+const fs = require('fs');
+function containerMemMB() {
+  for (const f of ['/sys/fs/cgroup/memory.current', '/sys/fs/cgroup/memory/memory.usage_in_bytes']) {
+    try { return Math.round(Number(fs.readFileSync(f, 'utf8')) / 1048576); } catch (e) { /* try next */ }
+  }
+  return 0;
+}
+const LIMIT_MB = Number(process.env.MEM_LIMIT_MB) || 512;
+// Resident memory of the browser's own process tree (the part we can actually free by restarting it).
+function chromeMemMB() {
+  try {
+    const pid = browser && browser.process() && browser.process().pid;
+    if (!pid) return 0;
+    const { execSync } = require('child_process');
+    const out = execSync(`ps -o rss= --ppid ${pid} -p ${pid}`, { encoding: 'utf8' });
+    const rss = Math.round(out.split('\n').map((x) => Number(x.trim()) || 0).reduce((a, b) => a + b, 0) / 1024);
+    const total = containerMemMB();
+    return total ? Math.min(rss, total) : rss; // RSS double-counts shared pages: never report more than the container uses
+  } catch (e) { return 0; }
+}
+setInterval(async () => {
+  if (!browser || busy > 0 || Date.now() - lastRestart < 20000) return; // never mid-call, and not in a loop
+  const total = containerMemMB();
+  const chrome = chromeMemMB();
+  // act only if the container is near the limit AND chrome is the big part of it
+  if (total > LIMIT_MB * 0.85 && chrome > LIMIT_MB * 0.35) {
+    note(`memory ${total}MB (browser ${chrome}MB) near ${LIMIT_MB}MB limit: restarting browser`);
+    lastRestart = Date.now();
+    try { await browser.close(); } catch (e) { /* ignore */ }
+    browser = null; page = null;
+  }
+}, 3000);
 
 function startDesktop() {
   const run = (cmd, args) => {
